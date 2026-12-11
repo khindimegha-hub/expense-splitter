@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: expense
+          POSTGRES_PASSWORD: expense
+          POSTGRES_DB: expense_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U expense -d expense_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    defaults:
+      run:
+        working-directory: backend
+
+    env:
+      PG_URL: postgresql://expense:expense@localhost:5432/expense_test
+      FLASK_APP: run.py
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Tests on SQLite (in memory)
+        run: pytest -q
+
+      - name: Tests on PostgreSQL
+        run: pytest -q
+        env:
+          TEST_DATABASE_URL: ${{ env.PG_URL }}
+
+      - name: Migrations apply cleanly to an empty PostgreSQL database
+        run: flask db upgrade
+        env:
+          DATABASE_URL: ${{ env.PG_URL }}
+
+      - name: Models and migrations are in sync (fails if a migration is missing)
+        run: flask db check
+        env:
+          DATABASE_URL: ${{ env.PG_URL }}

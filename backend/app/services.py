@@ -1,133 +1,123 @@
+"""Business logic. No Flask request/response code lives here.
+
+Every amount in this module is an INTEGER number of paise.
+"""
 import heapq
-from app.models import Member, Expense
+
+from sqlalchemy import func, select
+
+from app.models import Expense, ExpenseSplit, Member, db
+from app.money import paise_to_rupees
 
 
-def compute_equal_splits(amount, member_ids):
+def compute_equal_splits(total_paise, member_ids):
     """
-    Splits `amount` equally among `member_ids`, guaranteeing the shares
-    sum EXACTLY back to `amount` — even when division doesn't come out even.
+    Split `total_paise` equally among `member_ids`, guaranteeing the shares add up
+    to EXACTLY `total_paise`. Any leftover paise (e.g. 100.00 / 3) go one each to
+    the first members in the list.
 
-    Naive approach (round(amount/n, 2) for each person) can lose or gain
-    paise due to floating-point rounding (e.g. 100 / 3 = 33.33 each,
-    which sums to 99.99, not 100.00). This function distributes the
-    leftover paise to the first few members so the total always matches.
-
-    Returns a dict: {member_id: share_amount}
+    Returns {member_id: share_in_paise}.
     """
-    n = len(member_ids)
-    total_paise = int(round(amount * 100))  # work in integer paise to avoid float drift
-    base_share = total_paise // n
-    remainder = total_paise - (base_share * n)
+    member_ids = list(member_ids)
+    if not member_ids:
+        raise ValueError('member_ids cannot be empty')
+    if len(set(member_ids)) != len(member_ids):
+        raise ValueError('member_ids contains duplicates')
 
-    shares = {}
-    for i, member_id in enumerate(member_ids):
-        share_paise = base_share + (1 if i < remainder else 0)
-        shares[member_id] = round(share_paise / 100, 2)
-
-    return shares
+    base_share, remainder = divmod(total_paise, len(member_ids))
+    return {
+        member_id: base_share + (1 if index < remainder else 0)
+        for index, member_id in enumerate(member_ids)
+    }
 
 
 def calculate_balances(group_id):
     """
-    Computes each member's net balance in a group.
+    Net balance (in paise) of every member of a group.
 
-    Positive balance = this member is owed money (they paid more than their share)
-    Negative balance = this member owes money (they paid less than their share)
+        balance = total they paid - total of the shares they owe
 
-    Logic:
-      - When a member pays for an expense, credit them the full amount
-      - When a member is included in a split, debit them their share
-      - Net balance = total paid - total owed
+    Positive = owed money. Negative = owes money. The balances of a group always
+    add up to exactly zero because everything is an integer.
     """
-    members = Member.query.filter_by(group_id=group_id).all()
-    balances = {member.id: 0.0 for member in members}
+    members = Member.query.filter_by(group_id=group_id).order_by(Member.id).all()
 
-    expenses = Expense.query.filter_by(group_id=group_id).all()
+    paid_rows = db.session.execute(
+        select(Expense.paid_by_id, func.sum(Expense.amount_paise))
+        .where(Expense.group_id == group_id)
+        .group_by(Expense.paid_by_id)
+    ).all()
+    owed_rows = db.session.execute(
+        select(ExpenseSplit.member_id, func.sum(ExpenseSplit.share_paise))
+        .join(Expense, ExpenseSplit.expense_id == Expense.id)
+        .where(Expense.group_id == group_id)
+        .group_by(ExpenseSplit.member_id)
+    ).all()
 
-    for expense in expenses:
-        # Credit the payer
-        balances[expense.paid_by_id] += expense.amount
-
-        # Debit everyone included in the split
-        for split in expense.splits:
-            balances[split.member_id] -= split.share_amount
+    paid = {member_id: int(total) for member_id, total in paid_rows}
+    owed = {member_id: int(total) for member_id, total in owed_rows}
 
     result = []
     for member in members:
+        balance_paise = paid.get(member.id, 0) - owed.get(member.id, 0)
         result.append({
             'member_id': member.id,
             'member_name': member.name,
-            'balance': round(balances[member.id], 2)
+            'balance_paise': balance_paise,
+            'balance': paise_to_rupees(balance_paise),
         })
-
     return result
 
 
 def validate_split_members(group_id, member_ids):
-    """
-    Ensures every member_id in a split actually belongs to this group.
-    Prevents a bug where someone from another group gets added to a split.
-    """
+    """Return the ids in `member_ids` that do NOT belong to this group (empty = all valid)."""
     valid_ids = {m.id for m in Member.query.filter_by(group_id=group_id).all()}
-    invalid = [mid for mid in member_ids if mid not in valid_ids]
-    return invalid  # empty list means all valid
+    return [member_id for member_id in member_ids if member_id not in valid_ids]
 
 
 def simplify_debts(balances):
     """
-    Given a list of {member_id, member_name, balance} dicts,
-    computes the minimum-ish set of transactions to settle all debts.
+    Turn net balances into a small list of "who pays whom" transactions.
 
-    Algorithm: Greedy max-heap matching.
-      - Creditors (positive balance) go into a max-heap (people owed money)
-      - Debtors (negative balance) go into a max-heap (people who owe money)
-      - Repeatedly match the biggest creditor with the biggest debtor,
-        settle the smaller of the two amounts, and push back any remainder.
+    `balances` is a list of dicts with `member_id`, `member_name`, `balance_paise`.
 
-    This is a well-known greedy heuristic for the "minimum cash flow" problem.
-    NOTE: This does not guarantee the mathematically optimal minimum number
-    of transactions in all cases (that problem is NP-hard in general), but
-    it performs close to optimal and runs in O(n log n).
+    Greedy max-heap matching: repeatedly pair the person owed the most with the
+    person who owes the most and settle min(owed, owes). Runs in O(n log n) and
+    never needs more than (people - 1) transactions. It is a heuristic: the true
+    minimum is NP-hard, so it is not always optimal.
 
-    Returns a list of settlement transactions:
-      [{"from": "Arjun", "to": "Megha", "amount": 600.0}, ...]
+    Because balances are integers there is no "close enough to zero" fudge factor:
+    a balance is either exactly 0 (settled) or it is not.
     """
-    # Python's heapq is a min-heap, so negate values to simulate a max-heap
-    creditors = []  # (-balance, member_name) — people who are owed money
-    debtors = []    # (balance, member_name) — people who owe money (stored negative)
+    creditors = []  # max-heap via negation: (-amount, member_id, name)
+    debtors = []    # same, stored as positive amounts owed
 
     for entry in balances:
-        bal = round(entry['balance'], 2)
-        if bal > 0.01:
-            heapq.heappush(creditors, (-bal, entry['member_name']))
-        elif bal < -0.01:
-            heapq.heappush(debtors, (bal, entry['member_name']))
-        # balances within 0.01 of zero are treated as already settled
+        amount = entry['balance_paise']
+        if amount > 0:
+            heapq.heappush(creditors, (-amount, entry['member_id'], entry['member_name']))
+        elif amount < 0:
+            heapq.heappush(debtors, (amount, entry['member_id'], entry['member_name']))
 
     transactions = []
-
     while creditors and debtors:
-        credit_amt, creditor_name = heapq.heappop(creditors)
-        debit_amt, debtor_name = heapq.heappop(debtors)
+        neg_credit, creditor_id, creditor_name = heapq.heappop(creditors)
+        neg_debt, debtor_id, debtor_name = heapq.heappop(debtors)
+        credit, debt = -neg_credit, -neg_debt
 
-        credit_amt = -credit_amt   # back to positive
-        debit_amt = -debit_amt     # back to positive (was stored negative)
-
-        settle_amount = round(min(credit_amt, debit_amt), 2)
-
+        settled = min(credit, debt)
         transactions.append({
             'from': debtor_name,
+            'from_id': debtor_id,
             'to': creditor_name,
-            'amount': settle_amount
+            'to_id': creditor_id,
+            'amount': paise_to_rupees(settled),
+            'amount_paise': settled,
         })
 
-        remaining_credit = round(credit_amt - settle_amount, 2)
-        remaining_debit = round(debit_amt - settle_amount, 2)
-
-        # Push back whichever side still has a balance left
-        if remaining_credit > 0.01:
-            heapq.heappush(creditors, (-remaining_credit, creditor_name))
-        if remaining_debit > 0.01:
-            heapq.heappush(debtors, (-remaining_debit, debtor_name))
+        if credit > settled:
+            heapq.heappush(creditors, (-(credit - settled), creditor_id, creditor_name))
+        if debt > settled:
+            heapq.heappush(debtors, (-(debt - settled), debtor_id, debtor_name))
 
     return transactions

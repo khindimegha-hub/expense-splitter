@@ -11,12 +11,31 @@
   <header class="app-header">
     <h1>💸 Expense Splitter</h1>
     <p class="subtitle">Split bills, simplify debts.</p>
+    <div id="user-bar" class="user-bar hidden">
+      <span id="user-name"></span>
+      <button id="logout-btn" class="btn btn-small btn-secondary">Log out</button>
+    </div>
   </header>
 
   <main class="container">
 
+    <!-- VIEW 0: Login / Register -->
+    <section id="auth-view" class="view hidden">
+      <form id="auth-form" class="card auth-card">
+        <h2 id="auth-title">Log in</h2>
+        <input type="text" id="auth-name-input" placeholder="Your name" maxlength="100" autocomplete="name" class="hidden">
+        <input type="email" id="auth-email-input" placeholder="Email" maxlength="255" autocomplete="email" required>
+        <input type="password" id="auth-password-input" placeholder="Password (min 8 characters)" minlength="8" maxlength="128" autocomplete="current-password" required>
+        <button type="submit" id="auth-submit-btn" class="btn btn-primary">Log in</button>
+        <p class="auth-switch">
+          <span id="auth-switch-text">New here?</span>
+          <button type="button" id="auth-switch-btn" class="link-btn">Create an account</button>
+        </p>
+      </form>
+    </section>
+
     <!-- VIEW 1: Groups List -->
-    <section id="groups-view" class="view">
+    <section id="groups-view" class="view hidden">
       <div class="view-header">
         <h2>Your Groups</h2>
         <button id="show-create-group-btn" class="btn btn-primary">+ New Group</button>
@@ -24,7 +43,7 @@
 
       <!-- Create group form (hidden by default) -->
       <form id="create-group-form" class="card hidden">
-        <input type="text" id="group-name-input" placeholder="Group name (e.g. Goa Trip)" required>
+        <input type="text" id="group-name-input" placeholder="Group name (e.g. Goa Trip)" maxlength="100" required>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Create</button>
           <button type="button" id="cancel-create-group-btn" class="btn btn-secondary">Cancel</button>
@@ -54,9 +73,11 @@
           </div>
 
           <form id="add-member-form" class="inline-form hidden">
-            <input type="text" id="member-name-input" placeholder="Member name" required>
+            <input type="text" id="member-name-input" placeholder="Member name" maxlength="100" required>
+            <input type="email" id="member-email-input" placeholder="Their account email (optional)" maxlength="255">
             <button type="submit" class="btn btn-small btn-primary">Add</button>
           </form>
+          <p id="member-email-hint" class="muted-text hidden">Add an email to let that person open this group with their own login.</p>
 
           <ul id="members-list" class="simple-list">
             <!-- Members injected here -->
@@ -71,7 +92,7 @@
           </div>
 
           <form id="add-expense-form" class="expense-form hidden">
-            <input type="text" id="expense-desc-input" placeholder="What was it for? (e.g. Dinner)" required>
+            <input type="text" id="expense-desc-input" placeholder="What was it for? (e.g. Dinner)" maxlength="200" required>
             <input type="number" id="expense-amount-input" placeholder="Amount (₹)" min="0.01" step="0.01" required>
 
             <label class="field-label">Paid by</label>
