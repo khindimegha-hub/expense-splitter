@@ -1,39 +1,91 @@
-from flask import Blueprint, request, jsonify
-from app.models import db, Group, Member, Expense, ExpenseSplit
-from app.services import calculate_balances, validate_split_members, simplify_debts, compute_equal_splits
+from flask import Blueprint, g, jsonify
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.exc import IntegrityError
+
+from app.auth import (
+    get_expense_or_404,
+    get_group_or_404,
+    get_member_or_404,
+    login_required,
+)
+from app.models import Expense, ExpenseSplit, Group, Member, User, db
+from app.services import (
+    calculate_balances,
+    compute_equal_splits,
+    simplify_debts,
+    validate_split_members,
+)
+from app.validation import (
+    ValidationError,
+    clean_email,
+    clean_text,
+    get_json_object,
+    parse_amount_paise,
+    parse_id,
+    parse_id_list,
+)
 
 api = Blueprint('api', __name__)
+
+
+# ---------- HEALTH (public) ----------
+
+@api.route('/health', methods=['GET'])
+def health():
+    """Used by Render's health check. Also proves the database is reachable."""
+    db.session.execute(text('SELECT 1'))
+    return jsonify({'status': 'ok'})
+
 
 # ---------- GROUPS ----------
 
 @api.route('/groups', methods=['POST'])
+@login_required
 def create_group():
-    data = request.get_json()
-    if not data or not data.get('name'):
-        return jsonify({'error': 'name is required'}), 400
-    group = Group(name=data['name'])
+    """The creator becomes the owner AND the first member (linked to their account)."""
+    data = get_json_object()
+    user = g.current_user
+    group = Group(name=clean_text(data.get('name'), 'name', 100), owner_id=user.id)
+    group.members.append(Member(name=user.name, user_id=user.id))
     db.session.add(group)
     db.session.commit()
-    return jsonify(group.to_dict()), 201
+    return jsonify(group.to_dict(user.id)), 201
 
 
 @api.route('/groups', methods=['GET'])
+@login_required
 def list_groups():
-    groups = Group.query.all()
-    return jsonify([g.to_dict() for g in groups])
+    """Only the groups the current user owns or is a member of."""
+    user_id = g.current_user.id
+    groups = (
+        Group.query.filter(
+            or_(
+                Group.owner_id == user_id,
+                Group.id.in_(select(Member.group_id).where(Member.user_id == user_id)),
+            )
+        )
+        .order_by(Group.id)
+        .all()
+    )
+    return jsonify([grp.to_dict(user_id) for grp in groups])
 
 
 @api.route('/groups/<int:group_id>', methods=['GET'])
+@login_required
 def get_group(group_id):
-    group = Group.query.get_or_404(group_id)
-    result = group.to_dict()
+    group = get_group_or_404(group_id)
+    result = group.to_dict(g.current_user.id)
     result['members'] = [m.to_dict() for m in group.members]
     return jsonify(result)
 
 
 @api.route('/groups/<int:group_id>', methods=['DELETE'])
+@login_required
 def delete_group(group_id):
-    group = Group.query.get_or_404(group_id)
+    """Any participant can use a group, but only its owner can delete it."""
+    group = get_group_or_404(group_id)
+    if group.owner_id != g.current_user.id:
+        return jsonify({'error': 'only the group owner can delete this group'}), 403
     db.session.delete(group)
     db.session.commit()
     return jsonify({'message': 'deleted'}), 200
@@ -42,35 +94,63 @@ def delete_group(group_id):
 # ---------- MEMBERS ----------
 
 @api.route('/groups/<int:group_id>/members', methods=['POST'])
+@login_required
 def add_member(group_id):
-    Group.query.get_or_404(group_id)
-    data = request.get_json()
-    if not data or not data.get('name'):
-        return jsonify({'error': 'name is required'}), 400
-    member = Member(name=data['name'], group_id=group_id)
+    """
+    { "name": "Sam" }                            -> a plain member (no account needed)
+    { "name": "Sam", "email": "sam@x.com" }      -> also links Sam's registered account,
+                                                    so Sam can open this group too.
+    """
+    group = get_group_or_404(group_id)
+    data = get_json_object()
+    name = clean_text(data.get('name'), 'name', 100)
+
+    linked_user = None
+    if data.get('email') is not None:
+        email = clean_email(data['email'])
+        linked_user = User.query.filter_by(email=email).first()
+        if linked_user is None:
+            raise ValidationError('no registered user with that email')
+        if Member.query.filter_by(group_id=group.id, user_id=linked_user.id).first():
+            return jsonify({'error': 'that user is already in this group'}), 409
+
+    duplicate = Member.query.filter(
+        Member.group_id == group_id,
+        func.lower(Member.name) == name.lower(),
+    ).first()
+    if duplicate:
+        return jsonify({'error': f'a member named "{name}" already exists in this group'}), 409
+
+    member = Member(
+        name=name,
+        group_id=group_id,
+        user_id=linked_user.id if linked_user else None,
+    )
     db.session.add(member)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({'error': 'that user is already in this group'}), 409
     return jsonify(member.to_dict()), 201
 
 
 @api.route('/groups/<int:group_id>/members', methods=['GET'])
+@login_required
 def list_members(group_id):
-    Group.query.get_or_404(group_id)
-    members = Member.query.filter_by(group_id=group_id).all()
+    get_group_or_404(group_id)
+    members = Member.query.filter_by(group_id=group_id).order_by(Member.id).all()
     return jsonify([m.to_dict() for m in members])
 
 
 @api.route('/members/<int:member_id>', methods=['DELETE'])
+@login_required
 def delete_member(member_id):
-    """
-    Prevents deleting a member who is involved in existing expenses,
-    to avoid orphaned/broken balance calculations.
-    """
-    member = Member.query.get_or_404(member_id)
+    """Blocked when the member is part of any expense, to keep balances correct."""
+    member = get_member_or_404(member_id)
 
     has_expenses = Expense.query.filter_by(paid_by_id=member_id).first()
     has_splits = ExpenseSplit.query.filter_by(member_id=member_id).first()
-
     if has_expenses or has_splits:
         return jsonify({'error': 'cannot delete member with existing expenses. Delete their expenses first.'}), 400
 
@@ -81,182 +161,151 @@ def delete_member(member_id):
 
 # ---------- EXPENSES ----------
 
+def _check_members_in_group(group_id, paid_by_id, split_ids):
+    """Payer and everyone in the split must belong to this group."""
+    if not Member.query.filter_by(id=paid_by_id, group_id=group_id).first():
+        raise ValidationError('paid_by_id does not belong to this group')
+    invalid_ids = validate_split_members(group_id, split_ids)
+    if invalid_ids:
+        raise ValidationError(f'these member_ids do not belong to this group: {invalid_ids}')
+
+
+def _replace_splits(expense, amount_paise, split_ids):
+    """Delete the expense's old splits and create fresh equal splits."""
+    expense.splits.clear()
+    db.session.flush()  # run the DELETEs before the INSERTs (unique constraint)
+    shares = compute_equal_splits(amount_paise, split_ids)
+    for member_id in split_ids:
+        expense.splits.append(ExpenseSplit(member_id=member_id, share_paise=shares[member_id]))
+
+
 @api.route('/groups/<int:group_id>/expenses', methods=['POST'])
+@login_required
 def add_expense(group_id):
     """
-    Expected JSON:
     {
       "description": "Dinner",
-      "amount": 1200.0,
+      "amount": 1200.50,           // rupees, max 2 decimals
       "paid_by_id": 1,
-      "split_between": [1, 2, 3]   // equal split among these member ids
+      "split_between": [1, 2, 3]   // equal split, no duplicate ids
     }
     """
-    Group.query.get_or_404(group_id)
-    data = request.get_json()
+    get_group_or_404(group_id)
+    data = get_json_object()
 
-    required = ['description', 'amount', 'paid_by_id', 'split_between']
-    if not data or not all(k in data for k in required):
-        return jsonify({'error': f'required fields: {required}'}), 400
-
-    if not data['split_between']:
-        return jsonify({'error': 'split_between cannot be empty'}), 400
-
-    if data['amount'] <= 0:
-        return jsonify({'error': 'amount must be positive'}), 400
-
-    # Validate payer belongs to this group
-    payer = Member.query.filter_by(id=data['paid_by_id'], group_id=group_id).first()
-    if not payer:
-        return jsonify({'error': 'paid_by_id does not belong to this group'}), 400
-
-    # Validate all split members belong to this group
-    invalid_ids = validate_split_members(group_id, data['split_between'])
-    if invalid_ids:
-        return jsonify({'error': f'these member_ids do not belong to this group: {invalid_ids}'}), 400
+    description = clean_text(data.get('description'), 'description', 200)
+    amount_paise = parse_amount_paise(data.get('amount'))
+    paid_by_id = parse_id(data.get('paid_by_id'), 'paid_by_id')
+    split_ids = parse_id_list(data.get('split_between'), 'split_between')
+    _check_members_in_group(group_id, paid_by_id, split_ids)
 
     expense = Expense(
-        description=data['description'],
-        amount=data['amount'],
-        paid_by_id=data['paid_by_id'],
-        group_id=group_id
+        description=description,
+        amount_paise=amount_paise,
+        paid_by_id=paid_by_id,
+        group_id=group_id,
     )
     db.session.add(expense)
-    db.session.flush()  # get expense.id before commit
-
-    # Day 4: use remainder-safe split calculation so shares always sum
-    # exactly to the original amount (avoids floating-point rounding loss)
-    shares = compute_equal_splits(data['amount'], data['split_between'])
-    for member_id in data['split_between']:
-        db.session.add(ExpenseSplit(
-            expense_id=expense.id,
-            member_id=member_id,
-            share_amount=shares[member_id]
-        ))
-
+    _replace_splits(expense, amount_paise, split_ids)
     db.session.commit()
     return jsonify(expense.to_dict()), 201
 
 
 @api.route('/groups/<int:group_id>/expenses', methods=['GET'])
+@login_required
 def list_expenses(group_id):
-    Group.query.get_or_404(group_id)
-    expenses = Expense.query.filter_by(group_id=group_id).order_by(Expense.created_at.desc()).all()
+    get_group_or_404(group_id)
+    expenses = (
+        Expense.query.filter_by(group_id=group_id)
+        .order_by(Expense.created_at.desc(), Expense.id.desc())
+        .all()
+    )
     return jsonify([e.to_dict() for e in expenses])
 
 
 @api.route('/groups/<int:group_id>/expenses/by-member/<int:member_id>', methods=['GET'])
+@login_required
 def expenses_by_member(group_id, member_id):
-    """Returns all expenses in a group that a specific member paid for or was part of."""
-    Group.query.get_or_404(group_id)
-    expenses = Expense.query.filter_by(group_id=group_id).all()
-    filtered = [
-        e.to_dict() for e in expenses
-        if e.paid_by_id == member_id or any(s.member_id == member_id for s in e.splits)
-    ]
-    return jsonify(filtered)
+    """Expenses a member paid for or is part of."""
+    get_group_or_404(group_id)
+    Member.query.filter_by(id=member_id, group_id=group_id).first_or_404()
+    expenses = (
+        Expense.query.filter(
+            Expense.group_id == group_id,
+            or_(
+                Expense.paid_by_id == member_id,
+                Expense.splits.any(ExpenseSplit.member_id == member_id),
+            ),
+        )
+        .order_by(Expense.created_at.desc(), Expense.id.desc())
+        .all()
+    )
+    return jsonify([e.to_dict() for e in expenses])
 
 
 @api.route('/expenses/<int:expense_id>', methods=['PUT'])
+@login_required
 def update_expense(expense_id):
     """
-    Allows editing description, amount, paid_by_id, or split_between.
-    Re-calculates splits from scratch if amount or split_between changes.
-
-    Expected JSON (all fields optional, include only what you want to change):
-    {
-      "description": "Updated name",
-      "amount": 1500.0,
-      "paid_by_id": 2,
-      "split_between": [1, 2, 3]
-    }
+    Partial update: send only the fields to change. Everything is validated
+    BEFORE anything is modified. If `amount` or `split_between` is sent, the
+    equal split is recalculated from scratch.
     """
-    expense = Expense.query.get_or_404(expense_id)
-    data = request.get_json()
+    expense = get_expense_or_404(expense_id)
+    data = get_json_object()
 
-    if not data:
-        return jsonify({'error': 'no data provided'}), 400
+    editable = ('description', 'amount', 'paid_by_id', 'split_between')
+    if not any(field in data for field in editable):
+        raise ValidationError(f'send at least one of: {", ".join(editable)}')
 
-    if 'description' in data:
-        expense.description = data['description']
+    description = clean_text(data['description'], 'description', 200) if 'description' in data else expense.description
+    amount_paise = parse_amount_paise(data['amount']) if 'amount' in data else expense.amount_paise
+    paid_by_id = parse_id(data['paid_by_id'], 'paid_by_id') if 'paid_by_id' in data else expense.paid_by_id
+    split_ids = (
+        parse_id_list(data['split_between'], 'split_between')
+        if 'split_between' in data
+        else [s.member_id for s in expense.splits]
+    )
+    _check_members_in_group(expense.group_id, paid_by_id, split_ids)
 
-    if 'paid_by_id' in data:
-        payer = Member.query.filter_by(id=data['paid_by_id'], group_id=expense.group_id).first()
-        if not payer:
-            return jsonify({'error': 'paid_by_id does not belong to this group'}), 400
-        expense.paid_by_id = data['paid_by_id']
-
-    # If amount or split_between changes, recompute splits entirely
+    expense.description = description
+    expense.paid_by_id = paid_by_id
+    expense.amount_paise = amount_paise
     if 'amount' in data or 'split_between' in data:
-        new_amount = data.get('amount', expense.amount)
-        new_split = data.get('split_between', [s.member_id for s in expense.splits])
-
-        if new_amount <= 0:
-            return jsonify({'error': 'amount must be positive'}), 400
-
-        if not new_split:
-            return jsonify({'error': 'split_between cannot be empty'}), 400
-
-        invalid_ids = validate_split_members(expense.group_id, new_split)
-        if invalid_ids:
-            return jsonify({'error': f'these member_ids do not belong to this group: {invalid_ids}'}), 400
-
-        # Delete old splits, create new ones
-        for split in list(expense.splits):
-            db.session.delete(split)
-
-        expense.amount = new_amount
-
-        # Day 4: remainder-safe split calculation
-        shares = compute_equal_splits(new_amount, new_split)
-        for member_id in new_split:
-            db.session.add(ExpenseSplit(
-                expense_id=expense.id,
-                member_id=member_id,
-                share_amount=shares[member_id]
-            ))
+        _replace_splits(expense, amount_paise, split_ids)
 
     db.session.commit()
     return jsonify(expense.to_dict()), 200
 
 
 @api.route('/expenses/<int:expense_id>', methods=['DELETE'])
+@login_required
 def delete_expense(expense_id):
-    expense = Expense.query.get_or_404(expense_id)
+    expense = get_expense_or_404(expense_id)
     db.session.delete(expense)
     db.session.commit()
     return jsonify({'message': 'deleted'}), 200
 
 
-# ---------- BALANCES ----------
+# ---------- BALANCES & SETTLEMENTS ----------
 
 @api.route('/groups/<int:group_id>/balances', methods=['GET'])
+@login_required
 def get_balances(group_id):
-    """
-    Returns each member's net balance in the group.
-    Positive = they are owed money. Negative = they owe money.
-    This is the direct input to the debt-simplification algorithm.
-    """
-    Group.query.get_or_404(group_id)
-    balances = calculate_balances(group_id)
-    return jsonify(balances)
+    """Positive = is owed money. Negative = owes money."""
+    get_group_or_404(group_id)
+    return jsonify(calculate_balances(group_id))
 
-
-# ---------- SETTLEMENTS (debt simplification) ----------
 
 @api.route('/groups/<int:group_id>/settlements', methods=['GET'])
+@login_required
 def get_settlements(group_id):
-    """
-    Returns the minimum-ish set of transactions to settle all debts in the group.
-    This is the core differentiator of the project — debt simplification via
-    a greedy max-heap matching algorithm (see services.simplify_debts).
-    """
-    Group.query.get_or_404(group_id)
+    """Simplified list of payments that settles every debt in the group."""
+    get_group_or_404(group_id)
     balances = calculate_balances(group_id)
     settlements = simplify_debts(balances)
-
     return jsonify({
         'balances': balances,
         'settlements': settlements,
-        'transaction_count': len(settlements)
+        'transaction_count': len(settlements),
     })

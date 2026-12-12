@@ -1,9 +1,11 @@
 # 💸 Expense Splitter — with Debt Simplification
 
+![CI](https://github.com/khindimegha-hub/expense-splitter/actions/workflows/ci.yml/badge.svg)
+
 A full-stack expense-splitting app (like Splitwise) that goes beyond basic CRUD by implementing an actual **debt-simplification algorithm** — reducing a tangle of who-owes-whom into the minimum number of settlement transactions.
 
 **🔗 Live App:** https://khindimegha-hub.github.io/expense-splitter/frontend/index.html
-**🔗 Live API:** https://expense-splitter-api-sr80.onrender.com
+**🔗 Live API:** https://expense-splitter-api-sr80.onrender.com  ·  **API docs:** https://expense-splitter-api-sr80.onrender.com/api/docs
 **📦 Repo:** https://github.com/khindimegha-hub/expense-splitter
 
 > ⚠️ **Note:** The live backend runs on Render's free tier, which spins down after 15 minutes of inactivity. The first request after idle time may take 30–60 seconds to respond — this is expected, not a bug.
@@ -28,23 +30,27 @@ This project implements that algorithm from scratch, tests it against edge cases
 
 ## Features
 
+- **Accounts & auth** — register/login with hashed passwords (scrypt) and JWT bearer tokens
+- **Per-group authorization** — users only see and modify groups they own or belong to; strangers get a 404 (a group's existence is not leaked); only the owner can delete a group
 - **Groups** — create and delete groups
 - **Members** — add and remove members from a group (removal is blocked if the member is tied to existing expenses, to protect data integrity)
 - **Expense tracking** — add, edit, and delete expenses with custom payer and split-between selection
 - **Balance calculation** — real-time net balance per member (who's owed, who owes)
 - **Debt simplification** — greedy max-heap algorithm collapses N-way debts into the minimum settlement transactions
-- **Rounding-safe splits** — custom paise-based split calculation guarantees shares always sum exactly to the original amount (fixes a real floating-point bug most tutorials never catch)
+- **Exact money** — amounts are stored as integer paise (`BigInteger`) end to end; shares always sum exactly to the original amount and a group's balances always sum to exactly zero (replaced an earlier float-based implementation that could drift)
+- **Strict input validation** — one validation layer rejects bad amounts (`"abc"`, NaN, >2 decimals, negatives), blank names and duplicate member ids with a clean 400 instead of a 500
 - **Cross-group validation** — prevents a member from one group being added to another group's expense split
 
 ---
 
 ## Tech Stack
 
-**Backend:** Python, Flask, SQLAlchemy, SQLite, pytest
+**Backend:** Python, Flask, SQLAlchemy, PostgreSQL, Alembic (Flask-Migrate), PyJWT, pytest
 **Frontend:** Vanilla HTML/CSS/JavaScript (no framework — deliberately kept simple)
 **Infra:** Docker, Docker Compose, gunicorn (production WSGI server)
-**Deployment:** Render (backend), GitHub Pages (frontend)
-**Testing:** 16 automated tests — unit tests for the core algorithm + integration tests exercising the full HTTP API
+**Deployment:** Render + PostgreSQL (backend), GitHub Pages (frontend)
+**CI:** GitHub Actions — full test suite on SQLite *and* PostgreSQL, migrations applied to an empty Postgres, and a check that models and migrations match
+**Testing:** 240 automated tests — algorithm unit tests (including a randomized property test), validation, auth/JWT attacks, authorization, and full HTTP API integration
 
 ---
 
@@ -80,22 +86,28 @@ while creditors and debtors:
 expense-splitter/
 ├── backend/
 │   ├── app/
-│   │   ├── models.py       # SQLAlchemy models: Group, Member, Expense, ExpenseSplit
-│   │   ├── routes.py       # Flask REST API endpoints
-│   │   ├── services.py     # Business logic: balance calc, debt simplification, split rounding
+│   │   ├── models.py        # User, Group, Member, Expense, ExpenseSplit (money = integer paise)
+│   │   ├── routes.py        # REST API endpoints (all behind login)
+│   │   ├── auth.py          # JWT creation/verification + group-level authorization helpers
+│   │   ├── auth_routes.py   # /api/auth: register, login, me
+│   │   ├── validation.py    # centralised request validation
+│   │   ├── services.py      # balance calc, debt simplification, exact equal splits
+│   │   ├── money.py         # paise -> rupees display helper
+│   │   ├── errors.py        # JSON error handlers
+│   │   ├── openapi.py       # OpenAPI spec + Swagger UI (/api/docs)
 │   │   └── config.py
-│   ├── tests/
-│   │   ├── test_services.py  # 10 unit tests — algorithm correctness, edge cases
-│   │   └── test_api.py       # 6 integration tests — full HTTP request/response flow
+│   ├── migrations/          # Alembic: 0001 initial schema, 0002 users & ownership
+│   ├── tests/               # services, validation, api, auth, authorization, openapi
 │   ├── Dockerfile
-│   ├── requirements.txt
+│   ├── requirements.txt / requirements-dev.txt
 │   └── run.py
 ├── frontend/
 │   ├── index.html
 │   ├── css/style.css
 │   └── js/app.js
 ├── screenshots/
-└── docker-compose.yml
+├── .github/workflows/ci.yml
+└── docker-compose.yml   # backend + PostgreSQL
 ```
 
 **Design choice — separated business logic from routes:** `services.py` contains no Flask-specific code, making the core algorithms independently testable and reusable (e.g., could plug into a CLI tool or a different API framework without rewriting the logic).
@@ -106,11 +118,14 @@ expense-splitter/
 
 | Method | Endpoint | Description |
 |---|---|---|
-| POST | `/api/groups` | Create a group |
-| GET | `/api/groups` | List all groups |
+| POST | `/api/auth/register` | Create an account → `{user, token}` |
+| POST | `/api/auth/login` | Log in → `{user, token}` |
+| GET | `/api/auth/me` | Current user |
+| POST | `/api/groups` | Create a group (you become owner + first member) |
+| GET | `/api/groups` | List groups you own or belong to |
 | GET | `/api/groups/<id>` | Get group details + members |
-| DELETE | `/api/groups/<id>` | Delete a group |
-| POST | `/api/groups/<id>/members` | Add a member |
+| DELETE | `/api/groups/<id>` | Delete a group (owner only) |
+| POST | `/api/groups/<id>/members` | Add a member (optional `email` links a registered account) |
 | DELETE | `/api/members/<id>` | Remove a member (blocked if tied to expenses) |
 | POST | `/api/groups/<id>/expenses` | Add an expense |
 | GET | `/api/groups/<id>/expenses` | List expenses |
@@ -118,6 +133,9 @@ expense-splitter/
 | DELETE | `/api/expenses/<id>` | Delete an expense |
 | GET | `/api/groups/<id>/balances` | Get net balance per member |
 | GET | `/api/groups/<id>/settlements` | Get simplified settlement transactions |
+| GET | `/api/health` | Health check (public) |
+
+Everything except register, login and health needs `Authorization: Bearer <token>`. Full interactive docs: `/api/docs`.
 
 ---
 
@@ -128,10 +146,10 @@ expense-splitter/
 ```bash
 git clone https://github.com/khindimegha-hub/expense-splitter.git
 cd expense-splitter
-docker-compose up --build
+docker compose up --build
 ```
 
-Backend runs at `http://127.0.0.1:5000`. Open `frontend/index.html` in your browser (or serve it with VS Code's Live Server extension), and update `frontend/js/app.js`'s `API_BASE` to `http://127.0.0.1:5000/api` if testing locally.
+This starts PostgreSQL and the API (migrations run automatically on start) at `http://127.0.0.1:5000`. Serve the `frontend/` folder (VS Code Live Server on port 5500 works); when opened from `localhost`/`127.0.0.1` the frontend automatically talks to the local backend.
 
 ### Option B: Manual setup
 
@@ -141,11 +159,23 @@ python -m venv venv
 venv\Scripts\activate        # Windows
 # source venv/bin/activate   # macOS/Linux
 
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+cp .env.example .env          # then edit DATABASE_URL / SECRET_KEY
+flask --app run.py db upgrade # create the tables
 python run.py
 ```
 
-Then open `frontend/index.html` via Live Server or any static file server.
+With no `DATABASE_URL` set it falls back to a local SQLite file, which is fine for trying it out. Then serve `frontend/` with Live Server or any static file server.
+
+### Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | PostgreSQL URL (`postgres://` is accepted too) |
+| `SECRET_KEY` | Signs login tokens. **Required** when `APP_ENV=production` — the app refuses to start without it |
+| `APP_ENV` | `development` (default) or `production` |
+| `CORS_ORIGINS` | Comma-separated browser origins allowed to call the API |
+| `JWT_EXPIRES_HOURS` | Token lifetime (default 24) |
 
 ---
 
@@ -154,21 +184,26 @@ Then open `frontend/index.html` via Live Server or any static file server.
 ```bash
 cd backend
 pytest tests/ -v
+
+# run the same suite against PostgreSQL
+TEST_DATABASE_URL=postgresql://expense:expense@localhost:5432/expense_test pytest tests/
 ```
 
-16 tests covering:
-- Split calculation correctness (including the floating-point rounding fix)
-- Debt simplification algorithm correctness across multiple scenarios (simple case, already-settled, near-zero balances, single-debtor-multiple-creditors)
-- Full API integration (create group → add members → add expense → verify balances → verify settlements)
-- Data integrity guards (cross-group validation, member deletion safeguards)
+240 tests covering:
+- Exact integer-paise splitting and a randomized property test proving the suggested settlements bring every member to exactly zero
+- Input validation (bad amounts, blank names, duplicate ids, non-JSON bodies)
+- Auth: password hashing, expired / forged / unsigned (`alg: none`) tokens, every endpoint rejecting anonymous callers
+- Authorization: strangers get 404 on every group endpoint and cannot change anything; linked users can work in a group but not delete it
+- Full API integration and database-level guards
+- The OpenAPI spec matching the real routes exactly
 
 ---
 
 ## Known Limitations
 
-- **SQLite on Render's free tier is ephemeral** — data resets on redeploy/restart. A production deployment would use persistent PostgreSQL.
+- **Free-tier database limits** — check your hosting provider's current free PostgreSQL terms (some free tiers expire after a period); the schema is managed by Alembic migrations so moving to another Postgres host is a `DATABASE_URL` change plus `flask db upgrade`.
 - **Greedy algorithm is not provably optimal** in all cases (see algorithm section above) — a known, deliberate tradeoff for speed and simplicity over guaranteed minimality.
-- **No authentication** — this is a portfolio demo; a real deployment would need user accounts and access control per group.
+- **Basic auth only** — tokens live in `localStorage` and there is no refresh-token flow, password reset, email verification or login rate limiting.
 - **Free-tier cold starts** — first request after backend inactivity can take up to a minute.
 - **Equal splits only** — expenses are currently divided equally among selected members; unequal/percentage-based splits are not yet supported.
 
@@ -176,8 +211,7 @@ pytest tests/ -v
 
 ## What I'd Improve With More Time
 
-- PostgreSQL + persistent storage
-- User authentication and per-user group access
+- Refresh tokens / httpOnly cookies, email verification and rate limiting
 - Unequal/percentage-based expense splits
 - An exact (non-greedy) settlement algorithm as an optional mode, to compare against the heuristic
 - Real-time updates via WebSockets if multiple users are editing the same group

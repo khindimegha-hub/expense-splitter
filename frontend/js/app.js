@@ -1,12 +1,22 @@
-const API_BASE = 'https://expense-splitter-api-sr80.onrender.com/api';
+// Local development talks to a local backend; the deployed site talks to Render.
+const IS_LOCAL = ['localhost', '127.0.0.1', ''].includes(window.location.hostname);
+const API_BASE = IS_LOCAL
+  ? 'http://127.0.0.1:5000/api'
+  : 'https://expense-splitter-api-sr80.onrender.com/api';
+
+const TOKEN_KEY = 'expense_splitter_token';
 
 let currentGroupId = null;
+let currentUser = null;
+let authMode = 'login'; // 'login' | 'register'
 
 // ---------- DOM references ----------
+const authView = document.getElementById('auth-view');
 const groupsView = document.getElementById('groups-view');
 const groupDetailView = document.getElementById('group-detail-view');
 const groupsList = document.getElementById('groups-list');
 const groupDetailTitle = document.getElementById('group-detail-title');
+const deleteGroupBtn = document.getElementById('delete-group-btn');
 const membersList = document.getElementById('members-list');
 const expensesList = document.getElementById('expenses-list');
 const balancesList = document.getElementById('balances-list');
@@ -15,35 +25,70 @@ const settlementsSubtitle = document.getElementById('settlements-subtitle');
 const paidBySelect = document.getElementById('expense-paid-by-select');
 const splitCheckboxes = document.getElementById('expense-split-checkboxes');
 const toast = document.getElementById('toast');
+const userBar = document.getElementById('user-bar');
+const userNameLabel = document.getElementById('user-name');
+const addMemberForm = document.getElementById('add-member-form');
+const memberEmailHint = document.getElementById('member-email-hint');
+
+// ---------- Token storage (localStorage can be blocked, so always guard it) ----------
+
+function getToken() {
+  try { return localStorage.getItem(TOKEN_KEY); } catch (e) { return null; }
+}
+
+function setToken(token) {
+  try { localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* private mode: stay logged in for this page only */ }
+}
+
+function clearToken() {
+  try { localStorage.removeItem(TOKEN_KEY); } catch (e) { /* ignore */ }
+}
 
 // ---------- Utility ----------
 
+let toastTimer = null;
 function showToast(message, isError = false) {
   toast.textContent = message;
   toast.classList.remove('hidden');
   toast.classList.toggle('error', isError);
-  setTimeout(() => toast.classList.add('hidden'), 3000);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add('hidden'), 3000);
 }
 
-async function apiCall(endpoint, method = 'GET', body = null) {
+/**
+ * Calls the API. Sends the login token automatically.
+ * If the server says 401 on a normal call, the session is over: go back to login.
+ * Pass { auth: false } for the login/register calls themselves.
+ */
+async function apiCall(endpoint, method = 'GET', body = null, { auth = true } = {}) {
+  const headers = { 'Content-Type': 'application/json' };
+  const token = getToken();
+  if (auth && token) headers.Authorization = `Bearer ${token}`;
+
+  const options = { method, headers };
+  if (body) options.body = JSON.stringify(body);
+
+  let response;
+  let data = {};
   try {
-    const options = {
-      method,
-      headers: { 'Content-Type': 'application/json' }
-    };
-    if (body) options.body = JSON.stringify(body);
-
-    const response = await fetch(`${API_BASE}${endpoint}`, options);
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error || 'Something went wrong');
-    }
-    return data;
+    response = await fetch(`${API_BASE}${endpoint}`, options);
+    data = await response.json().catch(() => ({})); // e.g. an HTML 502 while Render wakes up
   } catch (err) {
-    showToast(err.message, true);
+    showToast('Cannot reach the server. If it was idle, wait a minute and retry.', true);
     throw err;
   }
+
+  if (auth && response.status === 401) {
+    logout('Your session expired. Please log in again.');
+    throw new Error('unauthorized');
+  }
+
+  if (!response.ok) {
+    const message = data.error || 'Something went wrong';
+    showToast(message, true);
+    throw new Error(message);
+  }
+  return data;
 }
 
 function initials(name) {
@@ -58,19 +103,82 @@ function escapeHtml(str) {
 
 // ---------- View switching ----------
 
-function showGroupsView() {
-  groupDetailView.classList.add('hidden');
-  groupsView.classList.remove('hidden');
+function showOnly(view) {
+  [authView, groupsView, groupDetailView].forEach(v => v.classList.add('hidden'));
+  view.classList.remove('hidden');
+}
+
+function showAuthView() {
   currentGroupId = null;
+  userBar.classList.add('hidden');
+  setAuthMode('login'); // always come back to the login form, never a stale "register" form
+  showOnly(authView);
+}
+
+function showGroupsView() {
+  currentGroupId = null;
+  showOnly(groupsView);
   loadGroups();
 }
 
 function showGroupDetailView(groupId) {
   currentGroupId = groupId;
-  groupsView.classList.add('hidden');
-  groupDetailView.classList.remove('hidden');
+  showOnly(groupDetailView);
   loadGroupDetail(groupId);
 }
+
+// ---------- Auth ----------
+
+function setAuthMode(mode) {
+  authMode = mode;
+  const registering = mode === 'register';
+  document.getElementById('auth-title').textContent = registering ? 'Create account' : 'Log in';
+  document.getElementById('auth-submit-btn').textContent = registering ? 'Create account' : 'Log in';
+  document.getElementById('auth-switch-text').textContent = registering ? 'Already have an account?' : 'New here?';
+  document.getElementById('auth-switch-btn').textContent = registering ? 'Log in' : 'Create an account';
+  document.getElementById('auth-name-input').classList.toggle('hidden', !registering);
+  document.getElementById('auth-name-input').required = registering;
+  document.getElementById('auth-password-input').autocomplete = registering ? 'new-password' : 'current-password';
+}
+
+function enterApp(user) {
+  currentUser = user;
+  userNameLabel.textContent = `Signed in as ${user.name}`;
+  userBar.classList.remove('hidden');
+  showGroupsView();
+}
+
+function logout(message) {
+  clearToken();
+  currentUser = null;
+  showAuthView();
+  if (message) showToast(message, true);
+}
+
+document.getElementById('auth-switch-btn').addEventListener('click', () => {
+  setAuthMode(authMode === 'login' ? 'register' : 'login');
+});
+
+document.getElementById('auth-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const email = document.getElementById('auth-email-input').value.trim();
+  const password = document.getElementById('auth-password-input').value;
+  const payload = { email, password };
+  if (authMode === 'register') {
+    payload.name = document.getElementById('auth-name-input').value.trim();
+  }
+
+  try {
+    const result = await apiCall(`/auth/${authMode}`, 'POST', payload, { auth: false });
+    setToken(result.token);
+    document.getElementById('auth-password-input').value = '';
+    enterApp(result.user);
+  } catch (err) {
+    // error already shown via toast in apiCall
+  }
+});
+
+document.getElementById('logout-btn').addEventListener('click', () => logout());
 
 // ---------- Groups ----------
 
@@ -88,10 +196,14 @@ async function loadGroups() {
     groups.forEach(group => {
       const card = document.createElement('div');
       card.className = 'group-card';
+      // Only the owner may delete a group, so only the owner sees the delete button.
+      const deleteButton = group.is_owner
+        ? `<button class="group-delete-btn" data-group-id="${group.id}" title="Delete group">✕</button>`
+        : '';
       card.innerHTML = `
         <div class="group-card-top">
           <h4>${escapeHtml(group.name)}</h4>
-          <button class="group-delete-btn" data-group-id="${group.id}" title="Delete group">✕</button>
+          ${deleteButton}
         </div>
         <p class="member-count">${group.member_count} member${group.member_count !== 1 ? 's' : ''}</p>
       `;
@@ -156,6 +268,7 @@ async function loadGroupDetail(groupId) {
   try {
     const group = await apiCall(`/groups/${groupId}`);
     groupDetailTitle.textContent = group.name;
+    deleteGroupBtn.classList.toggle('hidden', !group.is_owner);
     renderMembers(group.members);
     populateExpenseFormOptions(group.members);
 
@@ -164,7 +277,7 @@ async function loadGroupDetail(groupId) {
       loadBalancesAndSettlements(groupId)
     ]);
   } catch (err) {
-    showGroupsView();
+    if (getToken()) showGroupsView();
   }
 }
 
@@ -177,10 +290,11 @@ function renderMembers(members) {
   membersList.innerHTML = '';
   members.forEach(member => {
     const li = document.createElement('li');
+    const linkedBadge = member.user_id ? ' <span class="muted-text" title="Has an account">✓</span>' : '';
     li.innerHTML = `
       <span class="member-avatar">
         <span class="avatar-circle">${initials(member.name)}</span>
-        ${escapeHtml(member.name)}
+        ${escapeHtml(member.name)}${linkedBadge}
       </span>
       <button class="member-delete-btn" data-member-id="${member.id}" title="Remove member">✕</button>
     `;
@@ -206,19 +320,26 @@ function renderMembers(members) {
 }
 
 document.getElementById('show-add-member-btn').addEventListener('click', () => {
-  document.getElementById('add-member-form').classList.remove('hidden');
+  addMemberForm.classList.remove('hidden');
+  memberEmailHint.classList.remove('hidden');
   document.getElementById('member-name-input').focus();
 });
 
-document.getElementById('add-member-form').addEventListener('submit', async (e) => {
+addMemberForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   const nameInput = document.getElementById('member-name-input');
+  const emailInput = document.getElementById('member-email-input');
   const name = nameInput.value.trim();
+  const email = emailInput.value.trim();
   if (!name || !currentGroupId) return;
 
+  const payload = { name };
+  if (email) payload.email = email;
+
   try {
-    await apiCall(`/groups/${currentGroupId}/members`, 'POST', { name });
+    await apiCall(`/groups/${currentGroupId}/members`, 'POST', payload);
     nameInput.value = '';
+    emailInput.value = '';
     showToast('Member added');
     loadGroupDetail(currentGroupId);
   } catch (err) {
@@ -228,7 +349,7 @@ document.getElementById('add-member-form').addEventListener('submit', async (e) 
 
 // ---------- Delete Group (from detail view) ----------
 
-document.getElementById('delete-group-btn').addEventListener('click', async () => {
+deleteGroupBtn.addEventListener('click', async () => {
   if (!currentGroupId) return;
   if (!confirm('Delete this group and all its expenses? This cannot be undone.')) return;
 
@@ -339,10 +460,10 @@ document.getElementById('add-expense-form').addEventListener('submit', async (e)
 
   const description = document.getElementById('expense-desc-input').value.trim();
   const amount = parseFloat(document.getElementById('expense-amount-input').value);
-  const paidById = parseInt(paidBySelect.value);
+  const paidById = parseInt(paidBySelect.value, 10);
 
   const checkedBoxes = splitCheckboxes.querySelectorAll('input[type="checkbox"]:checked');
-  const splitBetween = Array.from(checkedBoxes).map(cb => parseInt(cb.value));
+  const splitBetween = Array.from(checkedBoxes).map(cb => parseInt(cb.value, 10));
 
   if (!description || !amount || amount <= 0) {
     showToast('Please enter a description and valid amount', true);
@@ -400,10 +521,11 @@ function renderBalances(balances) {
     let statusClass = 'balance-zero';
     let statusText = 'settled up';
 
-    if (entry.balance > 0.01) {
+    // balance_paise is an exact integer, so "settled" means exactly 0 (no 0.01 fudge).
+    if (entry.balance_paise > 0) {
       statusClass = 'balance-positive';
       statusText = `is owed ₹${entry.balance.toFixed(2)}`;
-    } else if (entry.balance < -0.01) {
+    } else if (entry.balance_paise < 0) {
       statusClass = 'balance-negative';
       statusText = `owes ₹${Math.abs(entry.balance).toFixed(2)}`;
     }
@@ -441,4 +563,19 @@ function renderSettlements(settlements) {
 
 // ---------- Init ----------
 
-loadGroups();
+async function init() {
+  setAuthMode('login');
+  if (!getToken()) {
+    showAuthView();
+    return;
+  }
+  try {
+    const user = await apiCall('/auth/me');
+    enterApp(user);
+  } catch (err) {
+    // a 401 already sent us back to the login screen; for network errors, show it too
+    if (authView.classList.contains('hidden')) showAuthView();
+  }
+}
+
+init();

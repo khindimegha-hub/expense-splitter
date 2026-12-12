@@ -448,3 +448,73 @@ body {
   color: #dc2626;
   background: #fee2e2;
 }
+
+/* ---------- Auth (login / register) ---------- */
+.auth-card {
+  max-width: 380px;
+  margin: 40px auto;
+}
+
+.auth-card h2 {
+  margin-bottom: 16px;
+  font-size: 20px;
+}
+
+.auth-card input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  font-size: 14px;
+  margin-bottom: 12px;
+}
+
+.auth-card .btn-primary {
+  width: 100%;
+}
+
+.auth-switch {
+  margin-top: 14px;
+  font-size: 14px;
+  color: #6b7280;
+  text-align: center;
+}
+
+.link-btn {
+  background: none;
+  border: none;
+  color: #2563eb;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.user-bar {
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  color: #cbd5e1;
+}
+
+/* Add-member form now has a name AND an optional email field */
+#add-member-form {
+  flex-wrap: wrap;
+}
+
+#add-member-form input {
+  margin-bottom: 0;
+  min-width: 140px;
+}
+
+#member-email-hint {
+  margin: -6px 0 12px;
+  font-size: 12px;
+}

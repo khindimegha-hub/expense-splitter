@@ -2,16 +2,22 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install dependencies first (better layer caching — only reinstalls if requirements.txt changes)
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    FLASK_APP=run.py
+
+# Install dependencies first (better layer caching: only reinstalls if requirements.txt changes)
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy the rest of the application code
 COPY . .
+
+# Do not run as root inside the container
+RUN useradd --create-home appuser && chown -R appuser /app
+USER appuser
 
 EXPOSE 5000
 
-# Use Flask's built-in server for simplicity (fine for a portfolio project;
-# a production deployment would use gunicorn instead — see Day 9 note)
-ENV FLASK_APP=run.py
-CMD ["python", "run.py"]
+# 1) apply any pending database migrations, 2) start gunicorn (a real WSGI server).
+# Render provides $PORT; locally it falls back to 5000.
+CMD ["sh", "-c", "flask db upgrade && gunicorn --bind 0.0.0.0:${PORT:-5000} --workers 2 run:app"]
